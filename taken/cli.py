@@ -134,6 +134,13 @@ def build_parser():
         help="discover: only consider repos in this language.",
     )
     parser.add_argument(
+        "--topic",
+        metavar="TOPIC",
+        default=None,
+        help="discover: only consider repos carrying this GitHub topic "
+        f"(searches up to {discover.TOPIC_REPO_LIMIT} matching repos, then their issues).",
+    )
+    parser.add_argument(
         "--min-contributors",
         type=_non_negative_int,
         default=0,
@@ -168,6 +175,36 @@ def build_parser():
         metavar="P",
         help="discover: probability a bandit pick explores uniformly "
         "instead of following sampled yields (default: 0.15).",
+    )
+    parser.add_argument(
+        "--pool",
+        type=_non_negative_int,
+        default=None,
+        metavar="N",
+        help="discover: verify-pool size (default: 40 anonymous, 80 logged in; "
+        "anonymous tier is capped at 40).",
+    )
+    parser.add_argument(
+        "--labels",
+        metavar="LABELS",
+        default=None,
+        help="discover: comma-separated issue labels to OR in the search query "
+        "(default: good first issue, good-first-issue, beginner friendly, help wanted).",
+    )
+    parser.add_argument(
+        "--stop-after",
+        type=_non_negative_int,
+        default=None,
+        metavar="N",
+        help="discover: stop verifying once N GO candidates are ranked.",
+    )
+    parser.add_argument(
+        "--budget-calls",
+        type=_non_negative_int,
+        default=None,
+        metavar="N",
+        help="discover: hard cap on API calls for the run; return partial ranked "
+        "results when reached.",
     )
     parser.add_argument(
         "--health",
@@ -423,16 +460,30 @@ def _read_targets_file(args, targets):
 def _run_discover_command(parser, args):
     if args.targets or args.file:
         parser.error("--discover takes no targets")
+    if args.label is not None and getattr(args, "labels", None) is not None:
+        parser.error("use either --label or --labels, not both")
     if args.label is not None:
         try:
             discover.check_label(args.label)
         except ValueError as exc:
             parser.error(f"argument --label: {exc}")
+    if getattr(args, "labels", None) is not None:
+        try:
+            discover.parse_labels(args.labels)
+        except ValueError as exc:
+            parser.error(f"argument --labels: {exc}")
     if args.language is not None:
         try:
             discover.check_language(args.language)
         except ValueError as exc:
             parser.error(f"argument --language: {exc}")
+    if args.topic is not None:
+        # GitHub topics are lowercase; topic search ignores case.
+        args.topic = args.topic.lower()
+        try:
+            discover.check_topic(args.topic)
+        except ValueError as exc:
+            parser.error(f"argument --topic: {exc}")
     if args.jobs < 1:
         # Usage error: exit 3 before _run_with_stats so the budget identity
         # probe (a gh call) never fires, as for unparseable targets.
@@ -580,6 +631,7 @@ def _discover_options(args, bar):
         limit=_effective_limit(args, 20),
         language=args.language,
         label=args.label,
+        topic=args.topic,
         min_contributors=args.min_contributors,
         me=args.me,
         jobs=args.jobs,
@@ -590,6 +642,10 @@ def _discover_options(args, bar):
         thresholds=_thresholds_from_args(args),
         allocation=args.allocation,
         explore_floor=args.explore_floor,
+        labels=getattr(args, "labels", None),
+        pool=getattr(args, "pool", None),
+        stop_after=getattr(args, "stop_after", None),
+        budget_calls=getattr(args, "budget_calls", None),
     )
 
 
@@ -601,8 +657,37 @@ def _warn_search_errors(results):
         )
 
 
+def _warn_budget_exhausted(results, args):
+    if not getattr(results, "budget_exhausted", False):
+        return
+    cap = getattr(args, "budget_calls", None)
+    detail = f" ({cap:,})" if cap is not None else ""
+    print(
+        f"warning: partial results: API call budget cap{detail} reached",
+        file=sys.stderr,
+    )
+
+
+def _format_discover_spend(results):
+    verified = getattr(results, "verified", len(results))
+    api_calls = getattr(results, "api_calls", 0)
+    go_count = len(results)
+    cand_noun = "candidate" if verified == 1 else "candidates"
+    call_noun = "API call" if api_calls == 1 else "API calls"
+    return f"verified {verified:,} {cand_noun}, {api_calls:,} {call_noun}, {go_count} GO"
+
+
 def _report_no_candidates(results):
     """Explain an empty candidate list; exit 3 when everything errored."""
+    if getattr(results, "topic_repos", None) == 0:
+        # The repo search came back empty: say so instead of blaming
+        # verification, which never ran.
+        print(
+            "no candidates: no repositories match the topic with the given "
+            "--language and label (check the topic name at https://github.com/topics)",
+            file=sys.stderr,
+        )
+        return 0
     errors = getattr(results, "errors", 0)
     total = getattr(results, "total", 0)
     if errors and errors == total:
@@ -615,7 +700,14 @@ def _report_no_candidates(results):
             file=sys.stderr,
         )
         return 3
-    if errors:
+    if getattr(results, "budget_exhausted", False):
+        verified = getattr(results, "verified", 0)
+        print(
+            f"no candidates passed verification "
+            f"(API call budget cap reached after verifying {verified} of {total} candidates)",
+            file=sys.stderr,
+        )
+    elif errors:
         print(
             f"no candidates passed verification "
             f"({errors} of {total} candidates failed with errors)",
@@ -647,6 +739,8 @@ def _print_discover_results(results, args):
                         for r in results
                     ],
                     **checks.result_metadata(results),
+                    "api_calls": getattr(results, "api_calls", 0),
+                    "budget_exhausted": getattr(results, "budget_exhausted", False),
                 },
                 indent=2,
             )
@@ -667,13 +761,17 @@ def run_discover(args):
         print(f"error: {exc}", file=sys.stderr)
         return 3
     _warn_search_errors(results)
+    _warn_budget_exhausted(results, args)
     if bar is not None:
         bar.close()
     if not results:
         if args.json:
             _print_discover_results(results, args)
-        return _report_no_candidates(results)
+        code = _report_no_candidates(results)
+        print(_format_discover_spend(results), file=sys.stderr)
+        return code
     _print_discover_results(results, args)
+    print(_format_discover_spend(results), file=sys.stderr)
     return 0
 
 

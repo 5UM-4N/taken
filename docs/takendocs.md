@@ -9,9 +9,10 @@ Auto-generated CLI reference for `taken`. Regenerate with
 
 ```text
 usage: taken [-h] [--file PATH] [--limit N] [--label LABEL] [--discover]
-             [--language LANG] [--min-contributors N] [--jobs N]
-             [--no-progress] [--allocation {bandit,recency}]
-             [--explore-floor P] [--health] [--claim-wait-days N]
+             [--language LANG] [--topic TOPIC] [--min-contributors N]
+             [--jobs N] [--no-progress] [--allocation {bandit,recency}]
+             [--explore-floor P] [--pool N] [--labels LABELS] [--stop-after N]
+             [--budget-calls N] [--health] [--claim-wait-days N]
              [--pr-stale-days N] [--gfi-stale-days N] [--json] [--verbose]
              [--debug] [--me LOGIN] [--no-cache] [--clear-cache] [--graphql]
              [--rest] [--persistent-session] [--pr-idle-days N]
@@ -37,6 +38,9 @@ options:
   --discover            discover top candidates via GitHub issue search,
                         verified and ranked.
   --language LANG       discover: only consider repos in this language.
+  --topic TOPIC         discover: only consider repos carrying this GitHub
+                        topic (searches up to 20 matching repos, then their
+                        issues).
   --min-contributors N  discover: only consider repos with at least N
                         contributors in the last 90 days.
   --jobs N              discover: verify candidates with N parallel workers
@@ -49,6 +53,15 @@ options:
                         freshest first.
   --explore-floor P     discover: probability a bandit pick explores uniformly
                         instead of following sampled yields (default: 0.15).
+  --pool N              discover: verify-pool size (default: 40 anonymous, 80
+                        logged in; anonymous tier is capped at 40).
+  --labels LABELS       discover: comma-separated issue labels to OR in the
+                        search query (default: good first issue, good-first-
+                        issue, beginner friendly, help wanted).
+  --stop-after N        discover: stop verifying once N GO candidates are
+                        ranked.
+  --budget-calls N      discover: hard cap on API calls for the run; return
+                        partial ranked results when reached.
   --health              report maintainer-facing repo health for one
                         owner/repo target (claims waiting, stale PRs, stale
                         beginner labels, untriaged issues); read-only, no
